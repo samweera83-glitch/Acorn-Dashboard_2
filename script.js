@@ -1,237 +1,295 @@
-document.addEventListener('DOMContentLoaded', () => {
+// Live CSV Export URL
+const csvUrl = "https://docs.google.com/spreadsheets/d/1n21xH8cSCR6Sz8JFa2qqBQ5PRk6Kn4d2/export?format=csv&gid=566514967";
 
-    // The public Google Sheet CSV export URL
-    const CSV_URL = 'https://docs.google.com/spreadsheets/d/1fUfAqMpGk0lf1qo9RGrn2SkEmOJ7DdzZZffr_MjT5cw/export?format=csv&gid=769594380';
+// Chart instances
+let liquidityChartInstance = null;
+let overdraftChartInstance = null;
+let debtorsChartInstance = null;
+
+// Chart.js global defaults for Dark Theme
+Chart.defaults.color = "#94a3b8";
+Chart.defaults.font.family = "'Inter', sans-serif";
+Chart.defaults.scale.grid.color = "rgba(255, 255, 255, 0.05)";
+Chart.defaults.plugins.tooltip.backgroundColor = "rgba(15, 23, 42, 0.9)";
+Chart.defaults.plugins.tooltip.titleColor = "#f8fafc";
+Chart.defaults.plugins.tooltip.padding = 10;
+Chart.defaults.plugins.tooltip.cornerRadius = 8;
+
+document.addEventListener("DOMContentLoaded", () => {
+    fetchData();
+    // Auto-refresh every 60 seconds
+    setInterval(fetchData, 60000);
+});
+
+function fetchData() {
+    const statusText = document.getElementById('last-updated');
+    const btn = document.querySelector('.icon-btn span');
     
-    // Set current date
-    const dateOptions = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' };
-    document.getElementById('currentDate').innerHTML = `
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
-        ${new Date().toLocaleDateString('en-US', dateOptions)}
-    `;
+    statusText.innerText = 'Syncing...';
+    btn.style.animation = 'spin 1s linear infinite';
+    
+    // Bypass cache with timestamp
+    const cacheBusterUrl = `${csvUrl}&t=${new Date().getTime()}`;
 
-    // Global variables to hold data and charts
-    let dashboardData = [];
-    let phaseChartInstance = null;
-    let statusChartInstance = null;
-
-    // Fetch and parse the CSV
-    Papa.parse(CSV_URL, {
+    Papa.parse(cacheBusterUrl, {
         download: true,
-        header: true,
+        header: false,
         skipEmptyLines: true,
         complete: function(results) {
             processData(results.data);
-            initializeDashboard();
+            
+            const now = new Date();
+            statusText.innerText = `Last synced: ${now.toLocaleTimeString()}`;
+            btn.style.animation = 'none';
         },
         error: function(err) {
-            console.error("Error fetching or parsing CSV:", err);
-            document.getElementById('tableBody').innerHTML = '<tr><td colspan="5">Error loading live data from Google Sheets.</td></tr>';
+            console.error("Error fetching CSV:", err);
+            statusText.innerText = 'Sync Failed';
+            btn.style.animation = 'none';
+        }
+    });
+}
+
+function processData(rows) {
+    if (!rows || rows.length === 0) return;
+    
+    // Date from Report Header (usually Row 2)
+    const rawDateRow = rows[2] || [];
+    const reportDate = rawDateRow[0] ? rawDateRow[0] : 'Latest';
+    document.getElementById('report-date').innerText = `As of: ${reportDate}`;
+
+    let netLiquidity = 0;
+    let shortTermDebt = 0;
+    let cebReceivables = 0;
+    let totalOd = 0;
+
+    let inShortTermDebt = false;
+    let inDebtorAge = false;
+    let inOd = false;
+
+    let debtorMonth1 = "Recent Month";
+    let debtorMonth2 = "Previous Month";
+
+    const debtors = [];
+    const overdrafts = [];
+    const liquidityBreakdown = { 'Cash in Hand': 0, 'Unit Trust': 0, 'OD Balance': 0 };
+
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!row) continue;
+        
+        // Trim strings for easier matching
+        const r = row.map(v => typeof v === 'string' ? v.trim() : v);
+
+        // --- Extrema KPI Extraction ---
+        const netLiqIdx = r.indexOf('Net liquidity position');
+        if (netLiqIdx !== -1) {
+            netLiquidity = parseCurrency(r[netLiqIdx + 1] || r[netLiqIdx + 2] || r[netLiqIdx + 3]);
+        }
+
+        const cebIdx = r.indexOf('CEB Receivables');
+        if (cebIdx !== -1) {
+            cebReceivables = parseCurrency(r[cebIdx + 1] || r[cebIdx + 2] || r[cebIdx + 3]);
+        }
+        
+        // --- Section Parsing Logic ---
+        // Identify table headers
+        if (r[0] === 'Short Term Debt') { inShortTermDebt = true; inDebtorAge = false; inOd = false; continue; }
+        if (r[0] === 'Debtor Age Analysis') { inDebtorAge = true; inShortTermDebt = false; inOd = false; continue; }
+        if (r[0] === 'Permanent Overdrafts') { inOd = true; inShortTermDebt = false; inDebtorAge = false; continue; }
+
+        // Short Term Debt total
+        if (inShortTermDebt && r[0] === 'Total') {
+            shortTermDebt = parseCurrency(r[2] || r[3]);
+            inShortTermDebt = false;
+        }
+
+        // Debtor Age Headers
+        if (inDebtorAge && !r[0] && r[1] && r[2]) {
+            debtorMonth1 = r[1];
+            debtorMonth2 = r[2];
+        }
+
+        // Debtor Age Data
+        if (inDebtorAge && r[0] && r[0] !== 'Company' && r[0] !== 'Total') {
+            const totalStr = r[3] || r[r.length - 1]; // Fallback to last column sometimes
+            const total = parseCurrency(totalStr);
+            const amt1 = parseCurrency(r[1]);
+            const amt2 = parseCurrency(r[2]);
+            if (total > 0) {
+                debtors.push({ company: r[0], amount1: amt1, amount2: amt2, total: total });
+            }
+        }
+
+        // Permanent Overdrafts
+        if (inOd && r[0] && r[0] !== 'Company' && r[0] !== 'Total') {
+            // Usually Lender is col 2, Outstanding is col 7
+            let bal = parseCurrency(r[7]);
+            let lender = r[2] || r[1] || r[0]; // fallback
+            if (bal !== 0) {
+                let absBal = Math.abs(bal);
+                overdrafts.push({ lender: lender, amount: absBal });
+                totalOd += absBal;
+            }
+        }
+
+        // --- Liquidity Category Parsing ---
+        // Look for any row containing these keywords to build the pie chart
+        const rStr = r.join(' ');
+        if (rStr.includes('Actual Cash in hand')) {
+            const idx = r.findIndex(c => c && c.includes('Actual Cash in hand'));
+            liquidityBreakdown['Cash in Hand'] += parseCurrency(r[idx + 1] || r[idx + 2]);
+        }
+        if (rStr.includes('Unit Trust/CAM/MM')) {
+            const idx = r.findIndex(c => c && c.includes('Unit Trust/CAM/MM'));
+            liquidityBreakdown['Unit Trust'] += parseCurrency(r[idx + 1] || r[idx + 2]);
+        }
+        if (rStr.includes('OD Balance') && !inOd) { // Exclude OD sub-headers
+            const idx = r.findIndex(c => c && c.includes('OD Balance'));
+            liquidityBreakdown['OD Balance'] += Math.abs(parseCurrency(r[idx + 1] || r[idx + 2]));
+        }
+    }
+
+    // --- Update KPI DOM ---
+    document.getElementById('kpi-liquidity').innerText = formatCurrency(netLiquidity);
+    document.getElementById('kpi-debt').innerText = formatCurrency(shortTermDebt);
+    document.getElementById('kpi-receivables').innerText = formatCurrency(cebReceivables);
+    document.getElementById('kpi-overdraft').innerText = formatCurrency(totalOd);
+
+    // Filter out minimal empty debtors for cleaner charts
+    debtors.sort((a,b) => b.total - a.total);
+    const topDebtors = debtors.slice(0, 10); // show top 10
+
+    // --- Update Charts ---
+    renderCharts(liquidityBreakdown, overdrafts, topDebtors, debtorMonth1, debtorMonth2);
+}
+
+function parseCurrency(str) {
+    if (!str) return 0;
+    // Remove quotes, commas, spaces, currency symbols, and handle (parentheses) as negative
+    let cleaned = String(str).replace(/[\s,"']/g, '');
+    let isNegative = false;
+    if (cleaned.startsWith('(') && cleaned.endsWith(')')) {
+        isNegative = true;
+        cleaned = cleaned.substring(1, cleaned.length - 1);
+    } else if (cleaned.startsWith('-')) {
+        isNegative = true;
+        cleaned = cleaned.substring(1);
+    }
+    
+    // Return 0 if it's explicitly '-' or empty
+    if(cleaned === '-' || cleaned === '') return 0;
+
+    let v = parseFloat(cleaned);
+    if (isNaN(v)) return 0;
+    return isNegative ? -v : v;
+}
+
+function formatCurrency(num) {
+    return "Rs. " + num.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+}
+
+// --- Charting Logic ---
+function renderCharts(liqData, odData, debtorData, month1Label = 'Recent Month', month2Label = 'Previous Month') {
+    // 1. Liquidity Pie
+    const ctxLiq = document.getElementById('liquidityChart').getContext('2d');
+    if(liquidityChartInstance) liquidityChartInstance.destroy();
+    
+    liquidityChartInstance = new Chart(ctxLiq, {
+        type: 'doughnut',
+        data: {
+            labels: Object.keys(liqData),
+            datasets: [{
+                data: Object.values(liqData),
+                backgroundColor: ['#34d399', '#38bdf8', '#fb7185'],
+                borderWidth: 0,
+                hoverOffset: 4
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { position: 'bottom' }
+            },
+            cutout: '70%'
         }
     });
 
-    function processData(rawData) {
-        dashboardData = [];
+    // 2. Overdraft Bar
+    const ctxOd = document.getElementById('overdraftChart').getContext('2d');
+    if(overdraftChartInstance) overdraftChartInstance.destroy();
 
-        rawData.forEach((row, index) => {
-            // Mapping specific columns based on the CSV headers
-            // Ensure we handle empty values robustly
-            const activity = row["Overall Activity "] || row["Overall Activity"] || `Unnamed Activity ${index}`;
-            const remarks = row["Remarks "] || row["Remarks"] || "";
-            const responsibility = row["Function Responsibility "] || row["Function Responsibility"] || "Unassigned";
-            const phaseRaw = row["CGO Master Timeline"] || "Uncategorized";
-            
-            // Normalize phase (e.g., 'Phase 1', 'Phase 2')
-            let phase = phaseRaw.trim();
-            if(!phase.startsWith('Phase') && phase !== 'Uncategorized') {
-                phase = 'Other'; 
+    // Group OD by lender just in case
+    const odGroups = {};
+    odData.forEach(d => {
+        odGroups[d.lender] = (odGroups[d.lender] || 0) + d.amount;
+    });
+
+    overdraftChartInstance = new Chart(ctxOd, {
+        type: 'bar',
+        data: {
+            labels: Object.keys(odGroups),
+            datasets: [{
+                label: 'Utilized Amount (LKR)',
+                data: Object.values(odGroups),
+                backgroundColor: '#818cf8',
+                borderRadius: 6
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { display: false }
+            },
+            scales: {
+                y: { beginAtZero: true }
             }
-
-            // A simple heuristic for timelines based on the CSV structure
-            const timeline = row["Dec to March "] || row["Dec to March"] || "Continuation";
-            
-            // Auto-determine status based on timeline text or logic (Adjustable)
-            let status = "Pending";
-            const timelineLower = timeline.toLowerCase();
-            if (timelineLower.includes('continuation')) status = "Ongoing";
-            if (timelineLower.includes('jan') && new Date().getMonth() > 0) status = "In Progress"; 
-            if (timelineLower.includes('dec') && new Date().getFullYear() >= 2026) status = "Completed";
-
-            // Only add if it's a real activity row (filtering out header sub-rows)
-            if(activity.length > 5 && activity !== "Overall Activity") {
-                dashboardData.push({
-                    activity: activity.trim(),
-                    remarks: remarks.trim(),
-                    functionResponsibility: responsibility.trim(),
-                    phase: phase,
-                    timeline: timeline.trim(),
-                    status: status
-                });
-            }
-        });
-    }
-
-    function calculateMetrics() {
-        const totalActivities = dashboardData.length;
-        
-        const phaseDistribution = dashboardData.reduce((acc, curr) => {
-            acc[curr.phase] = (acc[curr.phase] || 0) + 1;
-            return acc;
-        }, {});
-        
-        const statusDistribution = dashboardData.reduce((acc, curr) => {
-            acc[curr.status] = (acc[curr.status] || 0) + 1;
-            return acc;
-        }, {});
-
-        return { totalActivities, phaseDistribution, statusDistribution };
-    }
-
-    function initializeDashboard() {
-        const metrics = calculateMetrics();
-
-        // Populate Metrics UI
-        document.getElementById('metric-total').innerText = metrics.totalActivities;
-        
-        const completedCount = metrics.statusDistribution['Completed'] || 0;
-        document.getElementById('metric-completed').innerText = completedCount;
-        
-        const ongoingCount = (metrics.statusDistribution['Ongoing'] || 0) + (metrics.statusDistribution['In Progress'] || 0);
-        document.getElementById('metric-ongoing').innerText = ongoingCount;
-
-        // Render Initial Table
-        renderTable(dashboardData);
-
-        // Render Charts
-        renderCharts(metrics);
-        
-        // Setup filtering listeners if not already set
-        document.getElementById('searchInput').addEventListener('input', filterData);
-        document.getElementById('phaseFilter').addEventListener('change', filterData);
-    }
-
-    function renderTable(data) {
-        const tableBody = document.getElementById('tableBody');
-        tableBody.innerHTML = '';
-        
-        if(data.length === 0) {
-            tableBody.innerHTML = '<tr><td colspan="5" style="text-align:center;">No activities found.</td></tr>';
-            return;
         }
+    });
 
-        data.forEach(item => {
-            const tr = document.createElement('tr');
-            
-            // Status styling
-            let statusClass = 'pending';
-            if (item.status === 'Completed') statusClass = 'completed';
-            if (item.status === 'Ongoing' || item.status === 'In Progress') statusClass = 'ongoing';
+    // 3. Debtors Bar (Horizontal)
+    const ctxDebtors = document.getElementById('debtorsChart').getContext('2d');
+    if(debtorsChartInstance) debtorsChartInstance.destroy();
 
-            tr.innerHTML = `
-                <td class="td-activity">
-                    <div class="activity-title">${item.activity}</div>
-                    ${item.remarks ? `<div class="activity-remarks">${item.remarks}</div>` : ''}
-                </td>
-                <td>${item.functionResponsibility}</td>
-                <td><span class="phase-badge">${item.phase}</span></td>
-                <td>${item.timeline}</td>
-                <td><span class="status-badge ${statusClass}">${item.status}</span></td>
-            `;
-            tableBody.appendChild(tr);
-        });
-    }
-
-    const filterData = () => {
-        const searchInput = document.getElementById('searchInput');
-        const phaseFilter = document.getElementById('phaseFilter');
-        
-        const searchTerm = searchInput.value.toLowerCase();
-        const phaseTerm = phaseFilter.value;
-
-        const filtered = dashboardData.filter(item => {
-            const matchesSearch = item.activity.toLowerCase().includes(searchTerm) || 
-                                  item.functionResponsibility.toLowerCase().includes(searchTerm);
-            
-            const matchesPhase = phaseTerm === 'all' || item.phase.includes(phaseTerm);
-            
-            return matchesSearch && matchesPhase;
-        });
-
-        renderTable(filtered);
-    };
-
-    function renderCharts(metrics) {
-        // Common Chart Config
-        Chart.defaults.color = '#94A3B8';
-        Chart.defaults.font.family = "'Outfit', sans-serif";
-        
-        const phaseCtx = document.getElementById('phaseChart').getContext('2d');
-        const statusCtx = document.getElementById('statusChart').getContext('2d');
-
-        if(phaseChartInstance) phaseChartInstance.destroy();
-        if(statusChartInstance) statusChartInstance.destroy();
-
-        // Phase Chart (Doughnut)
-        phaseChartInstance = new Chart(phaseCtx, {
-            type: 'doughnut',
-            data: {
-                labels: Object.keys(metrics.phaseDistribution),
-                datasets: [{
-                    data: Object.values(metrics.phaseDistribution),
-                    backgroundColor: [
-                        'rgba(59, 130, 246, 0.8)',
-                        'rgba(16, 185, 129, 0.8)',
-                        'rgba(245, 158, 11, 0.8)',
-                        'rgba(139, 92, 246, 0.8)',
-                        'rgba(239, 68, 68, 0.8)'
-                    ],
-                    borderWidth: 0,
-                    hoverOffset: 4
-                }]
-            },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                plugins: {
-                    legend: { position: 'bottom' }
-                },
-                cutout: '70%'
-            }
-        });
-
-        // Status Chart (Bar)
-        statusChartInstance = new Chart(statusCtx, {
-            type: 'bar',
-            data: {
-                labels: Object.keys(metrics.statusDistribution),
-                datasets: [{
-                    label: 'Activities count',
-                    data: Object.values(metrics.statusDistribution),
-                    backgroundColor: [
-                        'rgba(245, 158, 11, 0.6)',  // Pending
-                        'rgba(59, 130, 246, 0.6)',  // In Progress
-                        'rgba(59, 130, 246, 0.6)',  // Ongoing
-                        'rgba(16, 185, 129, 0.6)'   // Completed
-                    ],
+    debtorsChartInstance = new Chart(ctxDebtors, {
+        type: 'bar', // For chart.js v3+, indexAxis: 'y' makes it horizontal
+        data: {
+            labels: debtorData.map(d => d.company),
+            datasets: [
+                {
+                    label: month1Label,
+                    data: debtorData.map(d => d.amount1),
+                    backgroundColor: '#38bdf8',
                     borderRadius: 4
-                }]
-            },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                plugins: {
-                    legend: { display: false }
                 },
-                scales: {
-                    y: {
-                        beginAtZero: true,
-                        grid: { color: 'rgba(255, 255, 255, 0.05)' }
-                    },
-                    x: {
-                        grid: { display: false }
-                    }
+                {
+                    label: month2Label,
+                    data: debtorData.map(d => d.amount2),
+                    backgroundColor: '#818cf8',
+                    borderRadius: 4
                 }
+            ]
+        },
+        options: {
+            indexAxis: 'y',
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { display: true, position: 'top', labels: { boxWidth: 12 } }
+            },
+            scales: {
+                x: { stacked: true, beginAtZero: true },
+                y: { stacked: true }
             }
-        });
-    }
-});
+        }
+    });
+}
+
+// Add a simple spin animation utility to the document head
+const style = document.createElement('style');
+style.innerHTML = `
+@keyframes spin { 100% { transform: rotate(360deg); } }
+`;
+document.head.appendChild(style);
